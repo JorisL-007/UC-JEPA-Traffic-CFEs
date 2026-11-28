@@ -1,4 +1,5 @@
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -34,7 +35,16 @@ def main(args):
         default_root_dir=args.output,
         callbacks=[checkpoint],
     )
-    trainer.fit(task, dm)
+    if args.checkpoint is None:
+        trainer.fit(task, dm)
+    if args.evaluate or args.checkpoint is not None:
+        checkpoint_path = args.checkpoint or checkpoint.best_model_path
+        if not checkpoint_path:
+            raise RuntimeError("No validation checkpoint was saved")
+        results = trainer.test(task, dm, ckpt_path=str(checkpoint_path))[0]
+        report = {"config": vars(args), "checkpoint": checkpoint_path, "metrics": results}
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / "evaluation.json").write_text(json.dumps(report, default=str, indent=2) + "\n")
     return trainer
 
 
@@ -43,6 +53,8 @@ def parse_args():
     parser.add_argument("--data", type=Path, default=ROOT / "data/metr_la_context.npz")
     parser.add_argument("--adj", type=Path, default=ROOT / "data/metr_la_adjacency.npz")
     parser.add_argument("--output", type=Path, default=Path("runs/tgcn"))
+    parser.add_argument("--evaluate", action="store_true", help="Evaluate the best checkpoint on the test split")
+    parser.add_argument("--checkpoint", type=Path, help="Evaluate this checkpoint without training")
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--seq_len", type=int, default=12)
     parser.add_argument("--pre_len", type=int, default=12)

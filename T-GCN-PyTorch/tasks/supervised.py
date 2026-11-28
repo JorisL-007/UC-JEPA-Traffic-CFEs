@@ -1,9 +1,11 @@
 import argparse
+import torch
 import torch.optim
 import torch.nn as nn
 import torch.nn.functional as F
 import pytorch_lightning as pl
 import utils.losses
+import utils.metrics
 
 
 class SupervisedForecastTask(pl.LightningModule):
@@ -33,8 +35,10 @@ class SupervisedForecastTask(pl.LightningModule):
     def loss(self, inputs, targets):
         if self._loss == "mse":
             return F.mse_loss(inputs, targets)
-        if self._loss == "mse_with_regularizer":
-            return utils.losses.mse_with_regularizer_loss(inputs, targets, self)
+        if self._loss in ("mse_with_regularizer", "mse_with_l1"):
+            return utils.losses.mse_with_regularizer_loss(
+                inputs, targets, self, l1=self._loss == "mse_with_l1"
+            )
         raise NameError("Loss not supported:", self._loss)
 
     def training_step(self, batch, batch_idx):
@@ -52,8 +56,29 @@ class SupervisedForecastTask(pl.LightningModule):
         loss = F.mse_loss(predictions, y) * self.feat_max_val ** 2
         self.log("val_loss", loss, batch_size=y.numel())
 
+    def on_test_epoch_start(self):
+        self.test_outputs = []
+
     def test_step(self, batch, batch_idx):
-        pass
+        predictions, y = self.shared_step(batch)
+        if y.numel():
+            self.test_outputs.append((predictions.cpu(), y.cpu()))
+
+    def on_test_epoch_end(self):
+        if not self.test_outputs:
+            raise ValueError("The test split contains no observed speeds")
+        prediction_batches, target_batches = zip(*self.test_outputs)
+        self.test_outputs.clear()
+        predictions = torch.cat(prediction_batches).double() * self.feat_max_val
+        y = torch.cat(target_batches).double() * self.feat_max_val
+        self.log_dict({
+            "RMSE": F.mse_loss(predictions, y).sqrt(),
+            "MAE": F.l1_loss(predictions, y),
+            "accuracy": utils.metrics.accuracy(predictions, y),
+            "R2": utils.metrics.r2(predictions, y),
+            "explained_variance": utils.metrics.explained_variance(predictions, y),
+            "observations": y.numel(),
+        })
 
     def configure_optimizers(self):
         return torch.optim.Adam(
@@ -67,5 +92,5 @@ class SupervisedForecastTask(pl.LightningModule):
         parser = argparse.ArgumentParser(parents=[parent_parser], add_help=False)
         parser.add_argument("--learning_rate", "--lr", type=float, default=1e-3)
         parser.add_argument("--weight_decay", "--wd", type=float, default=1.5e-3)
-        parser.add_argument("--loss", type=str, default="mse")
+        parser.add_argument("--loss", choices=["mse", "mse_with_regularizer", "mse_with_l1"], default="mse")
         return parser
