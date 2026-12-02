@@ -1,2 +1,4 @@
 .venv/
 /runs/
+__pycache__/
+TODO.md
