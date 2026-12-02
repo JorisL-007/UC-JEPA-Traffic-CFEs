@@ -2,7 +2,7 @@ import numpy as np
 import pytorch_lightning as pl
 from torch.utils.data import DataLoader
 
-from dataset import METRLAContextDataset
+from dataset import METRLAContextDataset, STATIC_FEATURE_NAMES, read_static_features
 
 
 class METRLADataModule(pl.LightningDataModule):
@@ -12,8 +12,10 @@ class METRLADataModule(pl.LightningDataModule):
         with np.load(data_path, allow_pickle=False) as data:
             speeds = data["speeds_kmh"].astype(np.float32)
             dynamic = data["dynamic"].astype(np.float32)
-            static = data["static"].astype(np.float32)
+            self.static = read_static_features(data)
             self.sensor_ids = data["sensor_ids"].astype(str)
+        self.static_feature_names = list(STATIC_FEATURE_NAMES)
+        static = self.static.astype(np.float32)
 
         with np.load(adj_path, allow_pickle=False) as graph:
             graph_ids = {sensor: i for i, sensor in enumerate(graph["sensor_ids"].astype(str))}

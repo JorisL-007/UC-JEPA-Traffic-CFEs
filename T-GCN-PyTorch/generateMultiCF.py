@@ -74,6 +74,9 @@ def main(args):
     dm = METRLADataModule(args.data, args.adj, seq_len=args.seq_len, pre_len=pre_len)
     if not torch.equal(state["model.adj"], torch.from_numpy(dm.adj)):
         raise ValueError("The checkpoint graph must match the dataset sensor graph")
+    checkpoint_features = state["model.tgcn_cell.graph_conv1.weights"].shape[0] - hidden_dim
+    if checkpoint_features != dm.num_features:
+        raise ValueError("Use a checkpoint trained with the single combined POI feature")
     model = models.TGCN(dm.adj, hidden_dim, num_features=dm.num_features, pre_len=pre_len)
     task = tasks.SupervisedForecastTask(model, **checkpoint["hyper_parameters"])
     task.load_state_dict(state)
@@ -85,9 +88,9 @@ def main(args):
     if args.population < 2 or args.generations < 1:
         raise ValueError("Use at least two individuals and one generation")
     x = dm.test_dataset[args.window]["x"].unsqueeze(0).to(args.device)
+    static = dm.static
+    names = dm.static_feature_names
     with np.load(args.data, allow_pickle=False) as data:
-        static = data["static"]
-        names = data["static_feature_names"].tolist()
         timestamps = data["timestamps"]
     sensor_ids = dm.sensor_ids.tolist()
     target = indices([args.sensor_id], sensor_ids, "target sensor")[0]

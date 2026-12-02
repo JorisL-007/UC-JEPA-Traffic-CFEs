@@ -29,6 +29,7 @@ FALLBACK_DEFAULT = (1, 50)
 
 POI_AMENITIES = ["fuel", "charging_station", "parking", "restaurant"]
 POI_NAMES = ["gas_station", "charging_station", "parking", "restaurant"]
+STATIC_FEATURE_NAMES = ("lanes", "speed_limit_kmh", "poi")
 
 
 def first(v):
@@ -109,18 +110,26 @@ def build_static_features(locs):
     lanes = lanes.fillna(lane_default)
     speed = speed.fillna(speed_default)
 
-    # POI counts within a buffer around each sensor
+    # Total POI count within a buffer around each sensor
     pois = ox.features_from_bbox(bbox=bbox, tags={"amenity": POI_AMENITIES})
-    pois = pois.reset_index()[["amenity", "geometry"]].to_crs(UTM_CRS)
-    pois["geometry"] = pois.geometry.centroid
+    points = pois.loc[pois["amenity"].isin(POI_AMENITIES)].to_crs(UTM_CRS).geometry.centroid
     buffers = snapped.geometry.buffer(POI_BUFFER_M)
 
-    static = pd.DataFrame({"lanes": lanes, "speed_limit_kmh": speed}, index=snapped.index)
-    for amenity, name in zip(POI_AMENITIES, POI_NAMES):
-        pts = pois[pois["amenity"] == amenity].geometry
-        static[name] = [int(pts.intersects(b).sum()) for b in buffers]
-
+    poi = [int(points.intersects(b).sum()) for b in buffers]
+    static = pd.DataFrame({"lanes": lanes, "speed_limit_kmh": speed, "poi": poi}, index=snapped.index)
     return static, imputed
+
+
+def read_static_features(data):
+    names = data["static_feature_names"].tolist()
+    static = data["static"]
+    road_columns = [names.index(name) for name in STATIC_FEATURE_NAMES[:2]]
+    if "poi" in names:
+        return static[:, road_columns + [names.index("poi")]]
+
+    # Earlier archives store the four categories separately.
+    poi_columns = [names.index(name) for name in POI_NAMES]
+    return np.column_stack((static[:, road_columns], static[:, poi_columns].sum(axis=1)))
 
 
 def build_dynamic_features(time_index, weather_csv):
