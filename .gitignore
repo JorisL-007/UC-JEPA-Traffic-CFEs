@@ -1,2 +1,4 @@
 .venv/
-.venv-analysis/
+/runs/
+__pycache__/
+TODO.md
