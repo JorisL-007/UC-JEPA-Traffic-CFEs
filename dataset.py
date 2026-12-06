@@ -1,4 +1,5 @@
 import re
+import pickle
 
 import geopandas as gpd
 import numpy as np
@@ -192,3 +193,8 @@ if __name__ == "__main__":
     sample = dataset[0]
     print(len(dataset), "samples")
     print({k: tuple(v.shape) for k, v in sample.items()})
+
+    with open('data/dataset.pkl', 'wb') as f:
+        pickle.dump(dataset, f)
+
+    print('Saved dataset as data/dataset.pkl')
