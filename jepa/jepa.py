@@ -1,5 +1,4 @@
 import copy
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -34,11 +33,12 @@ class SpatioTemporalEncoder(nn.Module):
 
 
 class Predictor(nn.Module):
+
     def __init__(self, d=64):
         super().__init__()
         self.net = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, d))
 
-    def forward(self, z):
+    def forward(self, z):  # (B, N, d)
         return self.net(z)
 
 
