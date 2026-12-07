@@ -1,3 +1,4 @@
+import argparse
 import re
 import pickle
 
@@ -29,10 +30,12 @@ FALLBACK_DEFAULT = (1, 50)
 
 POI_AMENITIES = ["fuel", "charging_station", "parking", "restaurant"]
 POI_NAMES = ["gas_station", "charging_station", "parking", "restaurant"]
+STATIC_FEATURE_NAMES = ("lanes", "speed_limit_kmh", "poi")
 
 
 def first(v):
-    return v[0] if isinstance(v, list) else v
+    # OSMnx can return merged tags in any order.
+    return min(v, key=str) if isinstance(v, list) else v
 
 
 def parse_lanes(v):
@@ -84,7 +87,7 @@ def build_static_features(locs):
     # Road segments with attributes
     G = ox.graph_from_bbox(bbox=bbox, network_type="drive")
     edges = ox.graph_to_gdfs(G, nodes=False)[["highway", "lanes", "maxspeed", "geometry"]]
-    edges = edges.reset_index(drop=True).to_crs(UTM_CRS)
+    edges = edges.sort_index().reset_index(drop=True).to_crs(UTM_CRS)
 
     # Snap sensors to the nearest road within SNAP_RADIUS_M
     sensors = gpd.GeoDataFrame(
@@ -93,7 +96,8 @@ def build_static_features(locs):
     snapped = gpd.sjoin_nearest(
         sensors, edges, how="left", max_distance=SNAP_RADIUS_M
     )
-    snapped = snapped.dropna(subset=["index_right"]).drop_duplicates("sensor_id")
+    snapped = snapped.dropna(subset=["index_right"]).sort_values("index_right")
+    snapped = snapped.drop_duplicates("sensor_id")
     snapped = snapped.set_index("sensor_id")
 
     # Road features with class-based imputation
@@ -107,18 +111,50 @@ def build_static_features(locs):
     lanes = lanes.fillna(lane_default)
     speed = speed.fillna(speed_default)
 
-    # POI counts within a buffer around each sensor
+    # Total POI count within a buffer around each sensor
     pois = ox.features_from_bbox(bbox=bbox, tags={"amenity": POI_AMENITIES})
-    pois = pois.reset_index()[["amenity", "geometry"]].to_crs(UTM_CRS)
-    pois["geometry"] = pois.geometry.centroid
+    points = pois.loc[pois["amenity"].isin(POI_AMENITIES)].to_crs(UTM_CRS).geometry.centroid
     buffers = snapped.geometry.buffer(POI_BUFFER_M)
 
-    static = pd.DataFrame({"lanes": lanes, "speed_limit_kmh": speed}, index=snapped.index)
-    for amenity, name in zip(POI_AMENITIES, POI_NAMES):
-        pts = pois[pois["amenity"] == amenity].geometry
-        static[name] = [int(pts.intersects(b).sum()) for b in buffers]
-
+    poi = [int(points.intersects(b).sum()) for b in buffers]
+    static = pd.DataFrame({"lanes": lanes, "speed_limit_kmh": speed, "poi": poi}, index=snapped.index)
     return static, imputed
+
+
+def read_static_features(data):
+    names = data["static_feature_names"].tolist()
+    static = data["static"]
+    road_columns = [names.index(name) for name in STATIC_FEATURE_NAMES[:2]]
+    if "poi" in names:
+        return static[:, road_columns + [names.index("poi")]]
+
+    # Earlier archives store the four categories separately.
+    poi_columns = [names.index(name) for name in POI_NAMES]
+    return np.column_stack((static[:, road_columns], static[:, poi_columns].sum(axis=1)))
+
+
+def load_context_archive(data_path, adj_path):
+    with np.load(data_path, allow_pickle=False) as data:
+        speeds = data["speeds_kmh"].astype(np.float32)
+        dynamic = data["dynamic"].astype(np.float32)
+        static = read_static_features(data)
+        sensor_ids = data["sensor_ids"].astype(str)
+
+    with np.load(adj_path, allow_pickle=False) as graph:
+        graph_ids = {sensor: i for i, sensor in enumerate(graph["sensor_ids"].astype(str))}
+        try:
+            order = [graph_ids[sensor] for sensor in sensor_ids]
+        except KeyError as error:
+            raise ValueError(f"Missing sensor in graph: {error.args[0]}") from error
+        adj = graph["adjacency"][np.ix_(order, order)].astype(np.float32)
+    np.fill_diagonal(adj, 0)  # Each predictor adds its own self-loops.
+    return speeds, dynamic, static, adj, sensor_ids
+
+
+def chronological_splits(length):
+    train_end = length * 7 // 10
+    val_end = length * 8 // 10
+    return slice(0, train_end), slice(train_end, val_end), slice(val_end, length)
 
 
 def build_dynamic_features(time_index, weather_csv):
@@ -167,6 +203,26 @@ class METRLAContextDataset(Dataset):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--snapshot", choices=["2012", "2026"], default="2012")
+    parser.add_argument("--output", help="Output .npz path")
+    args = parser.parse_args()
+
+    ox.settings.log_console = True
+    ox.settings.use_cache = True
+    ox.settings.cache_folder = "cache"
+    if args.snapshot == "2012":
+        # The cached historical query uses the September 2012 OSM snapshot.
+        ox.settings.overpass_settings += '[date:"2012-09-13T00:00:00Z"]'
+        ox.settings.overpass_url = "https://overpass.private.coffee/api"
+        ox.settings.overpass_rate_limit = False
+        ox.settings.max_query_area_size = 25_000_000
+        ox.settings.requests_timeout = 600
+        output = args.output or "data/metr_la_context.npz"
+    else:
+        # The cached 2026 queries use the default OSMnx settings.
+        output = args.output or "data/metr_la_context_2026.npz"
+
     # Inputs
     speeds_mph = read_metr_la_h5("data/METR-LA.h5")
     speeds_mph.columns = speeds_mph.columns.astype(str)

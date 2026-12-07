@@ -3,6 +3,7 @@ charset-normalizer==3.5.3
 cuda-bindings==13.5.0
 cuda-pathfinder==1.9.1
 cuda-toolkit==13.2.2
+deap==1.4.3
 filelock==4.3.1
 fsspec==2026.9.0
 geopandas==1.2.0
@@ -35,6 +36,7 @@ pandas==3.1.1
 pyogrio==0.13.0
 pyproj==3.8.0
 python-dateutil==4.0.0
+pytorch-lightning==2.6.1
 pytz==2023.4
 requests==2.34.2
 setuptools==84.2.1
