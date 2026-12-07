@@ -16,7 +16,8 @@ from utils.data.metr_la_data import METRLADataModule
 
 def main(args):
     pl.seed_everything(args.seed)
-    dm = METRLADataModule(args.data, args.adj, args.batch_size, args.seq_len, args.pre_len)
+    dm = METRLADataModule(args.data, args.adj, args.batch_size, args.seq_len, args.pre_len,
+                          shuffle_train=getattr(args, "shuffle_train", False))
     model = models.TGCN(dm.adj, args.hidden_dim, num_features=dm.num_features, pre_len=args.pre_len)
     task = tasks.SupervisedForecastTask(
         model=model,
@@ -56,6 +57,7 @@ def parse_args():
     parser.add_argument("--evaluate", action="store_true", help="Evaluate the best checkpoint on the test split")
     parser.add_argument("--checkpoint", type=Path, help="Evaluate this checkpoint without training")
     parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--shuffle-train", action="store_true", help="Shuffle windows within the training split")
     parser.add_argument("--seq_len", type=int, default=12)
     parser.add_argument("--pre_len", type=int, default=12)
     parser.add_argument("--max_epochs", type=int, default=1)

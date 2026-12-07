@@ -132,6 +132,30 @@ def read_static_features(data):
     return np.column_stack((static[:, road_columns], static[:, poi_columns].sum(axis=1)))
 
 
+def load_context_archive(data_path, adj_path):
+    with np.load(data_path, allow_pickle=False) as data:
+        speeds = data["speeds_kmh"].astype(np.float32)
+        dynamic = data["dynamic"].astype(np.float32)
+        static = read_static_features(data)
+        sensor_ids = data["sensor_ids"].astype(str)
+
+    with np.load(adj_path, allow_pickle=False) as graph:
+        graph_ids = {sensor: i for i, sensor in enumerate(graph["sensor_ids"].astype(str))}
+        try:
+            order = [graph_ids[sensor] for sensor in sensor_ids]
+        except KeyError as error:
+            raise ValueError(f"Missing sensor in graph: {error.args[0]}") from error
+        adj = graph["adjacency"][np.ix_(order, order)].astype(np.float32)
+    np.fill_diagonal(adj, 0)  # Each predictor adds its own self-loops.
+    return speeds, dynamic, static, adj, sensor_ids
+
+
+def chronological_splits(length):
+    train_end = length * 7 // 10
+    val_end = length * 8 // 10
+    return slice(0, train_end), slice(train_end, val_end), slice(val_end, length)
+
+
 def build_dynamic_features(time_index, weather_csv):
     t = pd.DatetimeIndex(time_index)
     dow = np.eye(7)[t.day_of_week]

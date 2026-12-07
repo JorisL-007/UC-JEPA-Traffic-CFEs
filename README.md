@@ -6,15 +6,41 @@ Download the METR-LA data from the following sources and store in 'data/'.
 - [METR-LA.h5](https://www.kaggle.com/datasets/annnnguyen/metr-la-dataset)
 - [graph_sensor_locations.csv](https://github.com/liyaguang/DCRNN/blob/master/data/sensor_graph/graph_sensor_locations.csv)
 
-## Build the contextual datasets
+## Contextual datasets
 
-Run from the repository root with the checked-in `cache/` directory and weather CSV.
-
-```sh
-python dataset.py --snapshot 2012  # data/metr_la_context.npz
-python dataset.py --snapshot 2026  # data/metr_la_context_2026.npz
-```
-
-Both builds use 2012 METR-LA speeds and weather. The static OSM context comes from the September 2012 snapshot or the November 2026 cached queries. Use `--output` to write to a different `.npz` path.
+The prepared `data/metr_la_context_*.npz` archives combine 2012 METR-LA speeds and weather with the OpenStreetMap snapshots named in each filename. `dataset.py` builds contextual archives from the raw inputs and OpenStreetMap.
 
 Each sensor has three static features (`lanes`, `speed_limit_kmh`, and `poi`). `poi` counts the gas stations, charging stations, parking facilities, and restaurants within the sensor's 100 m buffer. The forecaster also sums the four category counts when loading older archives.
+
+## Reproduce the CFE search
+
+Run from the repository root with the dependencies in `requirements.txt` installed. The demo uses the November 2026 context and the same chronological 70/10/20 split for both predictors. The JEPA training scripts are adapted from the pinned `jepa` branch. [Original JEPA trainers](https://github.com/JorisL-007/UC-JEPA-Traffic-CFEs/tree/edce93c6eb398782c5b8186c88979e1570db9133)
+
+Train the demo checkpoints on CUDA. If you already have both checkpoints for this archive, use their paths in the search command.
+
+```bash
+archive=data/metr_la_context_25-11-2026.npz
+run=runs/cfe_reproduction
+
+python train_encoder.py --data "$archive" --output "$run/encoder" --device cuda
+python train_head.py --data "$archive" --checkpoint "$run/encoder/pretrain_best.pt" \
+  --output "$run/jepa" --epochs 80 --device cuda --skip-test
+python T-GCN-PyTorch/main.py --data "$archive" --output "$run/tgcn" \
+  --accelerator gpu --shuffle-train --max_epochs 160 --weight_decay 0
+```
+
+The search targets a one-hour mean of 104.60736 km/h at sensor `716953`, using test window `3255`. It can edit only the three listed sensors. Each JSON report records the original forecast, the selected edits, and the remaining gap to the target.
+
+```bash
+tgcn_checkpoint=$(find "$run/tgcn" -maxdepth 1 -name '*.ckpt' -print -quit)
+for model in tgcn jepa; do
+  checkpoint=$tgcn_checkpoint
+  if [ "$model" = jepa ]; then checkpoint="$run/jepa/head_best.pt"; fi
+  for seed in 0 1 2; do
+    python T-GCN-PyTorch/generateMultiCF.py --model "$model" --data "$archive" \
+      --checkpoint "$checkpoint" --sensor-id 716953 --mutable-sensors 716953 718371 716951 \
+      --window 3255 --target-speed 104.60736 --population 320 --generations 2000 \
+      --device cuda --seed "$seed" --output "$run/cfe/$model/seed$seed.json"
+  done
+done
+```

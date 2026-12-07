@@ -2,6 +2,7 @@ import argparse
 import json
 import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -11,6 +12,9 @@ import models
 import tasks
 from main import ROOT
 from utils.data.metr_la_data import METRLADataModule
+from dataset import IN_STEPS, OUT_STEPS, STATIC_FEATURE_NAMES, chronological_splits, load_context_archive
+from train_encoder import window_starts
+from train_head import HeadDataset, load_jepa_model
 
 
 OBJECTIVES = ("validity", "proximity", "sparsity", "plausibility")
@@ -35,9 +39,9 @@ def objective_function(predicted, target, delta, plausibility, increase, decreas
     return list(zip(abs(predicted - target), proximity + penalty * violations, sparsity, plausibility))
 
 
-def apply_static_edits(x, profiles, sensors, channels, scales):
+def apply_static_edits(x, profiles, sensors, channels, scales, centers=0.0):
     modified = x.expand(len(profiles), -1, -1, -1).clone()
-    values = torch.as_tensor(profiles.astype(np.float32) / scales, dtype=x.dtype, device=x.device)
+    values = torch.as_tensor((profiles.astype(np.float32) - centers) / scales, dtype=x.dtype, device=x.device)
     modified[:, :, sensors[:, None], channels] = values[:, None]
     return modified
 
@@ -65,13 +69,25 @@ def indices(values, labels, label):
     return np.asarray([labels.index(value) for value in values], dtype=int)
 
 
-def main(args):
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+def load_forecast(kind, checkpoint_path, data_path, adj_path, seq_len, device, split="test"):
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if kind == "jepa":
+        speeds, dynamic, static, adj, sensor_ids = load_context_archive(data_path, adj_path)
+        model, stats = load_jepa_model(checkpoint, dynamic, static, adj, sensor_ids)
+        pre_len = model.speed_head.out_features
+        if seq_len != IN_STEPS or pre_len != OUT_STEPS:
+            raise ValueError("The JEPA trainer uses 12 input and 12 forecast steps")
+        train, val, test = chronological_splits(len(speeds))
+        starts = window_starts({"train": train, "val": val, "test": test}[split])
+        samples = HeadDataset(speeds, dynamic, static.astype(np.float32), starts, stats)
+        return SimpleNamespace(samples=samples, static=static, sensor_ids=sensor_ids.tolist(), pre_len=pre_len,
+                               predict=model.to(device).eval().forecast, speed_scale=float(stats["sp_std"]),
+                               speed_center=float(stats["sp_mean"]), static_scale=stats["st_std"],
+                               static_center=stats["st_mean"])
+
     state = checkpoint["state_dict"]
     pre_len, hidden_dim = state["model.linear.weight"].shape
-    dm = METRLADataModule(args.data, args.adj, seq_len=args.seq_len, pre_len=pre_len)
+    dm = METRLADataModule(data_path, adj_path, seq_len=seq_len, pre_len=pre_len)
     if not torch.equal(state["model.adj"], torch.from_numpy(dm.adj)):
         raise ValueError("The checkpoint graph must match the dataset sensor graph")
     checkpoint_features = state["model.tgcn_cell.graph_conv1.weights"].shape[0] - hidden_dim
@@ -80,19 +96,33 @@ def main(args):
     model = models.TGCN(dm.adj, hidden_dim, num_features=dm.num_features, pre_len=pre_len)
     task = tasks.SupervisedForecastTask(model, **checkpoint["hyper_parameters"])
     task.load_state_dict(state)
-    task.to(args.device).eval()
-    if not 0 <= args.window < len(dm.test_dataset):
-        raise ValueError(f"Window must be between 0 and {len(dm.test_dataset) - 1}")
+    return SimpleNamespace(samples=getattr(dm, f"{split}_dataset"), static=dm.static,
+                           sensor_ids=dm.sensor_ids.tolist(), pre_len=pre_len, predict=task.to(device).eval(),
+                           speed_scale=task.feat_max_val, speed_center=0.0, static_scale=dm.static_scale,
+                           static_center=np.zeros_like(dm.static_scale))
+
+
+def forecast_input(sample):
+    return sample["x"] if isinstance(sample, dict) else sample[0]
+
+
+def main(args):
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    forecast = load_forecast(getattr(args, "model", "tgcn"), args.checkpoint, args.data,
+                             args.adj, args.seq_len, args.device)
+    if not 0 <= args.window < len(forecast.samples):
+        raise ValueError(f"Window must be between 0 and {len(forecast.samples) - 1}")
     if not np.isfinite([args.target_speed, args.penalty]).all() or args.penalty < 0:
         raise ValueError("Target speed and penalty must be finite, with a nonnegative penalty")
     if args.population < 2 or args.generations < 1:
         raise ValueError("Use at least two individuals and one generation")
-    x = dm.test_dataset[args.window]["x"].unsqueeze(0).to(args.device)
-    static = dm.static
-    names = dm.static_feature_names
+    x = forecast_input(forecast.samples[args.window]).unsqueeze(0).to(args.device)
+    static = forecast.static
+    names = list(STATIC_FEATURE_NAMES)
     with np.load(args.data, allow_pickle=False) as data:
         timestamps = data["timestamps"]
-    sensor_ids = dm.sensor_ids.tolist()
+    sensor_ids = forecast.sensor_ids
     target = indices([args.sensor_id], sensor_ids, "target sensor")[0]
     editable_ids = args.mutable_sensors or [args.sensor_id]
     sensors = indices(editable_ids, sensor_ids, "mutable sensors")
@@ -119,10 +149,11 @@ def main(args):
             (upper[integer] != np.rint(upper[integer])).any()):
         raise ValueError("Bounds must be finite, contain the original values and be integral for counts")
     shape = original.shape
-    channels = columns + dm.num_features - len(names)
+    channels = columns + x.shape[-1] - len(names)
     sensor_tensor = torch.as_tensor(sensors, device=x.device)
     channel_tensor = torch.as_tensor(channels, device=x.device)
-    scales = dm.static_scale[columns]
+    scales = forecast.static_scale[columns]
+    centers = forecast.static_center[columns]
     sigma = np.array([3 if name == "lanes" else 30 if name == "speed_limit_kmh" else 5 for name in features])
 
     def init_individual():
@@ -132,8 +163,8 @@ def main(args):
 
     @torch.inference_mode()
     def predict(candidates):
-        modified = apply_static_edits(x, candidates, sensor_tensor, channel_tensor, scales)
-        return (task(modified).mean(dim=1) * task.feat_max_val).cpu().numpy()
+        modified = apply_static_edits(x, candidates, sensor_tensor, channel_tensor, scales, centers)
+        return (forecast.predict(modified).mean(dim=1) * forecast.speed_scale + forecast.speed_center).cpu().numpy()
 
     def score(candidates, predictions):
         profiles = np.repeat(static[sensors][None], len(candidates), axis=0)
@@ -189,11 +220,11 @@ def main(args):
     selected = min(range(len(results)), key=lambda i: results[i]["weighted_score"])
     changed = [i for i, item in enumerate(results) if item["changes"]]
     closest = min(changed, key=lambda i: results[i]["objectives"]["validity"], default=None)
-    start = timestamps[len(timestamps) * 8 // 10 + args.window]
+    start = timestamps[chronological_splits(len(timestamps))[-1].start + args.window]
     report = {"config": {**vars(args), "mutable_sensors": editable_ids, "features": features,
                          "bounds": dict(zip(features, np.column_stack((lower, upper)).tolist()))},
               "window_start": str(start), "forecast_start": str(start + np.timedelta64(5 * args.seq_len, "m")),
-              "forecast_steps": pre_len, "factual": result(original, factual, score(original[None], factual[None])[0]),
+              "forecast_steps": forecast.pre_len, "factual": result(original, factual, score(original[None], factual[None])[0]),
               "weighted_selection": with_network_effect(selected), "closest_changed": with_network_effect(closest),
               "pareto_front": results}
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +234,7 @@ def main(args):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Run the METR-LA NSGA-II counterfactual search")
+    parser.add_argument("--model", choices=["tgcn", "jepa"], default="tgcn")
     parser.add_argument("--data", type=Path, default=ROOT / "data/metr_la_context.npz")
     parser.add_argument("--adj", type=Path, default=ROOT / "data/metr_la_adjacency.npz")
     parser.add_argument("--checkpoint", type=Path, required=True)
