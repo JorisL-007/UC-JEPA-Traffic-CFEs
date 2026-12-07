@@ -7,11 +7,8 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from dataset import (
-    IN_STEPS, MPH_TO_KMH, OUT_STEPS,
-    build_dynamic_features, build_static_features, read_metr_la_h5,
-)
-from jepa import TrafficJEPA
+from data.dataset import IN_STEPS, MPH_TO_KMH, OUT_STEPS, build_dynamic_features, build_static_features, read_metr_la_h5
+from .jepa import TrafficJEPA
 
 SPEEDS_H5 = "data/METR-LA.h5"
 ADJ_PKL = "data/adj_mx.pkl"

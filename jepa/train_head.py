@@ -5,8 +5,8 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from jepa import TrafficJEPA
-from train_encoder import IN_STEPS, N_DYNAMIC, N_STATIC, SPAN, WindowDataset, prepare
+from .jepa import TrafficJEPA
+from .train_encoder import IN_STEPS, N_DYNAMIC, N_STATIC, SPAN, WindowDataset, prepare
 
 CKPT_IN = Path("checkpoints/pretrain_best.pt")
 OUT_DIR = Path("checkpoints")
