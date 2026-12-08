@@ -5,18 +5,15 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from data.dataset import chronological_splits, load_context_archive
 from .jepa import TrafficJEPA
-from .train_encoder import IN_STEPS, N_DYNAMIC, N_STATIC, SPAN, WindowDataset, prepare
+from .train_encoder import IN_STEPS, SPAN, WindowDataset, training_parser, window_starts
 
 CKPT_IN = Path("checkpoints/pretrain_best.pt")
-OUT_DIR = Path("checkpoints")
-
-BATCH_SIZE = 64
 EPOCHS = 50
 LR_HEAD = 1e-3
 UNFREEZE_ENCODER = True
 LR_ENCODER = 1e-4
-RUN_TEST = True
 SEED = 0
 
 
@@ -30,9 +27,9 @@ class HeadDataset(Dataset):
 
     def __getitem__(self, i):
         s = self.starts[i]
-        x_ctx, _ = self.base[i]
+        x_ctx = self.base._features(s, s + IN_STEPS)
         y = self.speeds[s + IN_STEPS : s + SPAN].astype(np.float32)
-        return x_ctx, torch.from_numpy(y)
+        return torch.from_numpy(x_ctx), torch.from_numpy(y)
 
 
 def predict_kmh(model, x_ctx, stats, grad_encoder):
@@ -75,39 +72,46 @@ def metrics(pred, true):
     }
 
 
-def main():
+def load_jepa_model(checkpoint, dynamic, static, adj, order):
+    if checkpoint["sensor_order"] != order.tolist():
+        raise ValueError("Sensor order in the checkpoint does not match the current data.")
+    state = checkpoint["model"]
+    out_steps, width = state["speed_head.weight"].shape
+    model = TrafficJEPA(torch.from_numpy(adj), in_dim=1 + dynamic.shape[1] + static.shape[1],
+                        d=width, out_steps=out_steps)
+    if not torch.equal(state["context_encoder.gcn.a_hat"], model.context_encoder.gcn.a_hat):
+        raise ValueError("The checkpoint graph must match the dataset sensor graph")
+    model.load_state_dict(state)
+    stats = {k: v.numpy() for k, v in checkpoint["stats"].items()}
+    return model, stats
+
+
+def main(args):
     torch.manual_seed(SEED)
     np.random.seed(SEED)
-    OUT_DIR.mkdir(exist_ok=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.output.mkdir(parents=True, exist_ok=True)
+    device = torch.device(args.device)
 
-    speeds, dynamic, static, adj, order = prepare()
-    T, N = speeds.shape
-    tr_end, va_end = int(0.7 * T), int(0.8 * T)
+    speeds, dynamic, static, adj, order = load_context_archive(args.data, args.adj)
+    static = static.astype(np.float32)
+    train, val, test = chronological_splits(len(speeds))
 
-    ckpt = torch.load(CKPT_IN, map_location=device, weights_only=False)
-    stats = ckpt["stats"]
-    if ckpt.get("sensor_order") is not None and list(ckpt["sensor_order"]) != list(order):
-        raise ValueError("Sensor order in the checkpoint does not match the current data.")
-
-    def starts(a, b):
-        return list(range(a, b - SPAN + 1))
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    model, stats = load_jepa_model(ckpt, dynamic, static, adj, order)
 
     train_dl = DataLoader(
-        HeadDataset(speeds, dynamic, static, starts(0, tr_end), stats),
-        batch_size=BATCH_SIZE, shuffle=True, drop_last=True,
+        HeadDataset(speeds, dynamic, static, window_starts(train, args.limit_windows), stats),
+        batch_size=args.batch_size, shuffle=True, drop_last=True,
     )
     val_dl = DataLoader(
-        HeadDataset(speeds, dynamic, static, starts(tr_end, va_end), stats),
-        batch_size=BATCH_SIZE,
+        HeadDataset(speeds, dynamic, static, window_starts(val, args.limit_windows), stats),
+        batch_size=args.batch_size,
     )
     test_dl = DataLoader(
-        HeadDataset(speeds, dynamic, static, starts(va_end, T), stats),
-        batch_size=BATCH_SIZE,
-    ) if RUN_TEST else None
+        HeadDataset(speeds, dynamic, static, window_starts(test, args.limit_windows), stats),
+        batch_size=args.batch_size,
+    ) if not args.skip_test else None
 
-    model = TrafficJEPA(torch.from_numpy(adj), in_dim=1 + N_DYNAMIC + N_STATIC, d=64)
-    model.load_state_dict(ckpt["model"])
     model.to(device)
 
     for p in model.parameters():
@@ -125,7 +129,7 @@ def main():
     opt = torch.optim.AdamW(groups)
 
     best_val, log = float("inf"), []
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, args.epochs + 1):
         model.train()
         running, n_batches = 0.0, 0
         for x, y in train_dl:
@@ -139,32 +143,38 @@ def main():
             n_batches += 1
 
         pv, tv = collect(model, val_dl, stats, device)
-        val_mae = metrics(pv, tv)["MAE"]
+        validation = metrics(pv, tv)
+        val_mae = validation["MAE"]
         train_mae = running / n_batches
-        log.append({"epoch": epoch, "train_mae_kmh": train_mae, "val_mae_kmh": val_mae})
+        log.append({"epoch": epoch, "train_mae_kmh": train_mae, "val_mae_kmh": val_mae,
+                    "val_rmse_kmh": validation["RMSE"], "val_accuracy": validation["Accuracy"]})
         print(f"Epoch {epoch:3d} | train MAE {train_mae:.3f} km/h | val MAE {val_mae:.3f} km/h")
 
         if val_mae < best_val:
             best_val = val_mae
-            torch.save({"model": model.state_dict(), "stats": stats, "sensor_order": order,
-                        "epoch": epoch, "val_mae": val_mae}, OUT_DIR / "head_best.pt")
+            torch.save({"model": model.state_dict(), "stats": ckpt["stats"], "sensor_order": order.tolist(),
+                        "epoch": epoch, "val_mae": val_mae, "val_rmse": validation["RMSE"],
+                        "val_accuracy": validation["Accuracy"]}, args.output / "head_best.pt")
 
-    pd.DataFrame(log).to_csv(OUT_DIR / "head_log.csv", index=False)
-    print(f"Best validation MAE: {best_val:.3f} km/h. Saved to {OUT_DIR / 'head_best.pt'}")
+    pd.DataFrame(log).to_csv(args.output / "head_log.csv", index=False)
+    print(f"Best validation MAE: {best_val:.3f} km/h. Saved to {args.output / 'head_best.pt'}")
 
-    if RUN_TEST:
-        best = torch.load(OUT_DIR / "head_best.pt", map_location=device, weights_only=False)
+    if test_dl is not None:
+        best = torch.load(args.output / "head_best.pt", map_location=device, weights_only=True)
         model.load_state_dict(best["model"])
         pt, tt = collect(model, test_dl, stats, device)
 
         rows = {"all steps": metrics(pt, tt)}
-        for h in range(OUT_STEPS_FOR_TABLE := pt.shape[1]):
+        for h in range(pt.shape[1]):
             rows[f"step {h + 1} ({5 * (h + 1)} min)"] = metrics(pt[:, h], tt[:, h])
         table = pd.DataFrame(rows).T
-        table.to_csv(OUT_DIR / "test_metrics.csv")
+        table.to_csv(args.output / "test_metrics.csv")
         print("\nTest metrics (km/h, observed entries only):")
         print(table.round(4).to_string())
 
 
 if __name__ == "__main__":
-    main()
+    parser = training_parser(EPOCHS)
+    parser.add_argument("--checkpoint", type=Path, default=CKPT_IN)
+    parser.add_argument("--skip-test", action="store_true", help="Save the best validation checkpoint without testing")
+    main(parser.parse_args())

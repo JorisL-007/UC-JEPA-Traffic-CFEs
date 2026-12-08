@@ -2,7 +2,7 @@ import numpy as np
 import pytorch_lightning as pl
 from torch.utils.data import DataLoader
 
-from dataset import METRLAContextDataset, STATIC_FEATURE_NAMES, chronological_splits, load_context_archive
+from data.dataset import METRLAContextDataset, STATIC_FEATURE_NAMES, chronological_splits, load_context_archive
 
 
 class METRLADataModule(pl.LightningDataModule):

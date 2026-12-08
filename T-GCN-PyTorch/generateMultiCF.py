@@ -12,9 +12,9 @@ import models
 import tasks
 from main import ROOT
 from utils.data.metr_la_data import METRLADataModule
-from dataset import IN_STEPS, OUT_STEPS, STATIC_FEATURE_NAMES, chronological_splits, load_context_archive
-from train_encoder import window_starts
-from train_head import HeadDataset, load_jepa_model
+from data.dataset import IN_STEPS, OUT_STEPS, STATIC_FEATURE_NAMES, chronological_splits, load_context_archive
+from jepa.train_encoder import window_starts
+from jepa.train_head import HeadDataset, load_jepa_model
 
 
 OBJECTIVES = ("validity", "proximity", "sparsity", "plausibility")

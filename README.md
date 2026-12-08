@@ -8,13 +8,13 @@ Download the METR-LA data from the following sources and store in 'data/'.
 
 ## Contextual datasets
 
-The prepared `data/metr_la_context_*.npz` archives combine 2012 METR-LA speeds and weather with the OpenStreetMap snapshots named in each filename. `dataset.py` builds contextual archives from the raw inputs and OpenStreetMap.
+The prepared `data/metr_la_context_*.npz` archives combine 2012 METR-LA speeds and weather with the OpenStreetMap snapshots named in each filename.
 
 Each sensor has three static features (`lanes`, `speed_limit_kmh`, and `poi`). `poi` counts the gas stations, charging stations, parking facilities, and restaurants within the sensor's 100 m buffer. The forecaster also sums the four category counts when loading older archives.
 
 ## Reproduce the CFE search
 
-Run from the repository root with the dependencies in `requirements.txt` installed. The demo uses the November 2026 context and the same chronological 70/10/20 split for both predictors. The JEPA training scripts are adapted from the pinned `jepa` branch. [Original JEPA trainers](https://github.com/JorisL-007/UC-JEPA-Traffic-CFEs/tree/edce93c6eb398782c5b8186c88979e1570db9133)
+Run from the repository root with the dependencies in `requirements.txt` installed. The demo uses the prepared November 2026 archive and the same chronological 70/10/20 split for both predictors. Each model uses 17 input channels made up of speed, 13 time and weather channels, and three static features. The JEPA training scripts are adapted from the pinned `jepa` branch. [Original JEPA trainers](https://github.com/JorisL-007/UC-JEPA-Traffic-CFEs/tree/edce93c6eb398782c5b8186c88979e1570db9133)
 
 Train the demo checkpoints on CUDA. If you already have both checkpoints for this archive, use their paths in the search command.
 
@@ -22,9 +22,9 @@ Train the demo checkpoints on CUDA. If you already have both checkpoints for thi
 archive=data/metr_la_context_25-11-2026.npz
 run=runs/cfe_reproduction
 
-python train_encoder.py --data "$archive" --output "$run/encoder" --device cuda
-python train_head.py --data "$archive" --checkpoint "$run/encoder/pretrain_best.pt" \
-  --output "$run/jepa" --epochs 80 --device cuda --skip-test
+python -m jepa.train_encoder --data "$archive" --output "$run/encoder" --device cuda --epochs 150
+python -m jepa.train_head --data "$archive" --checkpoint "$run/encoder/pretrain_best.pt" \
+  --output "$run/jepa" --epochs 150 --device cuda --skip-test
 python T-GCN-PyTorch/main.py --data "$archive" --output "$run/tgcn" \
   --accelerator gpu --shuffle-train --max_epochs 160 --weight_decay 0
 ```
